@@ -25,7 +25,7 @@ def correct_question_with_ai(question_text):
         raise AIProcessingError("[ERROR: No API keys found. Please check your .env file.]")
 
     try:
-        with open("QCleaner/prompt.txt", "r", encoding="utf-8") as f:
+        with open("prompt.txt", "r", encoding="utf-8") as f:
             prompt_template = f.read()
     except FileNotFoundError:
         raise AIProcessingError("[ERROR: prompt.txt not found.]")
@@ -35,8 +35,13 @@ def correct_question_with_ai(question_text):
     
     final_prompt = f"{prompt_template}\n\n{input_json_str}"
 
-    for i in range(len(API_KEYS)):
-        api_key = API_KEYS[i]
+    max_retries = 4
+    total_keys = len(API_KEYS)
+
+    for attempt in range(max_retries):
+        # Rotate through keys: attempt 0 uses key 0, attempt 1 uses key 1 (or 0 if len=1), etc.
+        key_index = attempt % total_keys
+        api_key = API_KEYS[key_index]
         
         try:
             client = genai.Client(api_key=api_key)
@@ -54,11 +59,11 @@ def correct_question_with_ai(question_text):
                 print(f"Warning: AI returned an empty response with key ...{api_key[-4:]}.")
                 
         except Exception as e:
-            print(f"Error with API key ...{api_key[-4:]}: {e}")
-            if i < len(API_KEYS) - 1:
-                print("Retrying with the next key...")
+            print(f"Error with API key ...{api_key[-4:]} (Attempt {attempt+1}/{max_retries}): {e}")
+            if attempt < max_retries - 1:
+                print("Retrying...")
                 time.sleep(1)
             else:
-                raise AIProcessingError(f"AI call failed after trying all keys. Last error: {e}")
+                raise AIProcessingError(f"AI call failed after {max_retries} attempts. Last error: {e}")
 
-    raise AIProcessingError("AI call failed after trying all keys, but no specific exception was caught.")
+    raise AIProcessingError(f"AI call failed after {max_retries} attempts, but no specific exception was caught.")
