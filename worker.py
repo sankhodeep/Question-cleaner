@@ -117,7 +117,7 @@ class Worker(QObject):
                  self.signals.progress.emit(thread_id, f"A critical error occurred with Q{q_num}: {e}")
 
             # Update UI
-            remaining_pool = [q['question_number'] for i, q in self.questions_data if q['question_number'] not in self.processed_questions]
+            remaining_pool = [q['question_number'] for q in self.questions_data if q['question_number'] not in self.processed_questions]
             self.signals.update_ui.emit(remaining_pool, self.processed_questions)
             self.signals.question_finished.emit(thread_id, q_num)
 
