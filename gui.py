@@ -61,23 +61,32 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
 
-        # --- Section 1: Source Selection ---
-        source_layout = QHBoxLayout()
-        source_layout.addWidget(QLabel("Source Folder:"))
-        self.source_path_edit = QLineEdit()
-        self.source_path_edit.setPlaceholderText("Select the folder containing 'questions.json'...")
-        self.source_path_edit.textChanged.connect(self.scan_for_questions)
-        source_layout.addWidget(self.source_path_edit)
+        # --- Section 1: Repo/Source Selection ---
+        repo_layout = QHBoxLayout()
+        repo_layout.addWidget(QLabel("Repo/Source Folder:"))
+        self.repo_path_edit = QLineEdit()
+        self.repo_path_edit.setPlaceholderText("e.g. C:\\path\\to\\repo")
+        self.repo_path_edit.textChanged.connect(self.scan_repo_for_modules)
+        repo_layout.addWidget(self.repo_path_edit)
 
         browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(self.browse_source)
-        source_layout.addWidget(browse_btn)
-        main_layout.addLayout(source_layout)
+        browse_btn.clicked.connect(self.browse_repo)
+        repo_layout.addWidget(browse_btn)
+        main_layout.addLayout(repo_layout)
 
-        # --- Section 2: Module/Question Info ---
-        self.info_label = QLabel("Available Questions: 0")
-        self.info_label.setStyleSheet("color: blue; font-weight: bold; margin: 10px 0;")
-        main_layout.addWidget(self.info_label)
+        # --- Section 2: Module Info ---
+        self.available_modules_label = QLabel("Available: None")
+        self.available_modules_label.setWordWrap(True)
+        self.available_modules_label.setStyleSheet("color: blue; font-weight: bold; margin: 10px 0;")
+        main_layout.addWidget(self.available_modules_label)
+
+        # --- Section 3: Module Selection ---
+        mod_select_layout = QHBoxLayout()
+        mod_select_layout.addWidget(QLabel("Select Modules to Process:"))
+        self.module_input_edit = QLineEdit()
+        self.module_input_edit.setPlaceholderText("e.g. 5, 10-16")
+        mod_select_layout.addWidget(self.module_input_edit)
+        main_layout.addLayout(mod_select_layout)
 
         # --- Section 3: Main Processing View ---
         processing_view = self._create_processing_view()
@@ -119,6 +128,12 @@ class MainWindow(QMainWindow):
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setSpacing(15)
+
+        # --- Module Status ---
+        self.module_status_label = QLabel("Current Module: Not Started")
+        self.module_status_label.setAlignment(Qt.AlignCenter)
+        self.module_status_label.setStyleSheet("font-weight: bold; color: green; margin-bottom: 5px;")
+        layout.addWidget(self.module_status_label)
 
         # --- Question Pool ---
         self.question_pool_label = QLabel("Question Pool: [Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q15...]")
@@ -181,29 +196,24 @@ class MainWindow(QMainWindow):
         return {"frame": frame, "num_label": question_num_label, "log_area": log_area}
 
     # --- UI Logic Methods ---
-    def browse_source(self):
-        directory = QFileDialog.getExistingDirectory(self, "Select Source Directory", self.source_path_edit.text())
+    def browse_repo(self):
+        directory = QFileDialog.getExistingDirectory(self, "Select Repo/Source Directory", self.repo_path_edit.text())
         if directory:
-            self.source_path_edit.setText(directory)
+            self.repo_path_edit.setText(directory)
 
-    def scan_for_questions(self):
-        path = self.source_path_edit.text()
-        questions_file = os.path.join(path, 'questions.json')
-        
+    def scan_repo_for_modules(self):
+        path = self.repo_path_edit.text()
         if not path or not os.path.isdir(path):
-            self.info_label.setText("Available Questions: Invalid Path")
+            self.available_modules_label.setText("Available: Invalid Path")
             return
-        
-        if not os.path.exists(questions_file):
-            self.info_label.setText("Available Questions: 'questions.json' not found in this folder.")
-            return
-            
+
         try:
-            with open(questions_file, 'r', encoding='utf-8') as f:
-                questions = json.load(f)
-            self.info_label.setText(f"Available Questions: {len(questions)}")
-        except (json.JSONDecodeError, IOError) as e:
-            self.info_label.setText(f"Error reading questions.json: {e}")
+            # Use a temporary worker to scan for modules
+            temp_worker = Worker(path, [])
+            _, display_str = temp_worker.scan_modules()
+            self.available_modules_label.setText(display_str)
+        except Exception as e:
+            self.available_modules_label.setText(f"Error scanning: {e}")
 
     # --- Config Methods (Reused from original project) ---
     def load_all_configs(self):
@@ -230,7 +240,7 @@ class MainWindow(QMainWindow):
         config_name, ok = QInputDialog.getText(self, "Save Configuration", "Enter a name for this configuration:")
         if ok and config_name:
             self.configs[config_name] = {
-                "source_path": self.source_path_edit.text(),
+                "repo_path": self.repo_path_edit.text(),
             }
             self.save_all_configs()
             self.populate_config_combo()
@@ -242,7 +252,7 @@ class MainWindow(QMainWindow):
         if config_name and config_name != "Select a config...":
             config_data = self.configs.get(config_name)
             if config_data:
-                self.source_path_edit.setText(config_data.get("source_path", ""))
+                self.repo_path_edit.setText(config_data.get("repo_path", ""))
 
     def delete_configuration(self):
         config_name = self.config_combo.currentText()
@@ -259,19 +269,43 @@ class MainWindow(QMainWindow):
 
     # --- Worker Methods ---
     def start_processing(self):
-        source_path = self.source_path_edit.text()
-        questions_file = os.path.join(source_path, 'questions.json')
+        repo_path = self.repo_path_edit.text()
+        module_input = self.module_input_edit.text()
 
-        if not source_path or not os.path.isdir(source_path) or not os.path.exists(questions_file):
-            QMessageBox.warning(self, "Input Error", "Please select a valid folder containing 'questions.json'.")
+        if not repo_path or not os.path.isdir(repo_path):
+            QMessageBox.warning(self, "Input Error", "Please select a valid repo path.")
             return
+
+        if not module_input:
+            QMessageBox.warning(self, "Input Error", "Please enter module numbers.")
+            return
+
+        # Parse modules
+        module_numbers = []
+        try:
+            parts = [part.strip() for part in module_input.split(',')]
+            for part in parts:
+                if '-' in part:
+                    start, end = map(int, part.split('-'))
+                    module_numbers.extend(range(start, end + 1))
+                else:
+                    module_numbers.append(int(part))
+            module_numbers = sorted(list(set(module_numbers)))
+        except ValueError:
+             QMessageBox.warning(self, "Input Error", "Invalid module format. Use numbers and ranges (e.g., 1, 5-10).")
+             return
+
+        if not module_numbers:
+             QMessageBox.warning(self, "Input Error", "No valid modules selected.")
+             return
 
         # UI State
         self.start_btn.setEnabled(False)
-        self.source_path_edit.setEnabled(False)
+        self.repo_path_edit.setEnabled(False)
+        self.module_input_edit.setEnabled(False)
         
         # Setup and run worker
-        self.worker = Worker(questions_file)
+        self.worker = Worker(repo_path, module_numbers) # Updated worker initialization
         self.worker_thread = threading.Thread(target=self.worker.run, daemon=True)
 
         # Connect signals
@@ -281,6 +315,7 @@ class MainWindow(QMainWindow):
         self.worker.signals.update_ui.connect(self.update_ui_lists)
         self.worker.signals.request_retry.connect(self.show_retry_dialog)
         self.worker.signals.finished.connect(self.on_process_finished)
+        self.worker.signals.module_started.connect(self.on_module_started)
 
         self.worker_thread.start()
 
@@ -324,9 +359,14 @@ class MainWindow(QMainWindow):
             processed_str = "..." + processed_str
         self.processed_questions_label.setText(f"Processed Questions: [{processed_str}]")
 
+    def on_module_started(self, module_name):
+        self.module_status_label.setText(f"Current Module: {module_name}")
+
     def on_process_finished(self):
         self.start_btn.setEnabled(True)
-        self.source_path_edit.setEnabled(True)
+        self.repo_path_edit.setEnabled(True)
+        self.module_input_edit.setEnabled(True)
+        self.module_status_label.setText("Current Module: Not Started")
         QMessageBox.information(self, "Done", "Processing finished!")
 
     def closeEvent(self, event):

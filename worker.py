@@ -1,3 +1,4 @@
+import os
 import time
 import json
 import queue
@@ -16,14 +17,16 @@ class WorkerSignals(QObject):
     question_finished = Signal(int, int) # thread_id, question_number
     update_ui = Signal(list, list) # remaining_pool, processed_list
     request_retry = Signal(str, object) # message, event
+    module_started = Signal(str) # module_name
 
 class Worker(QObject):
     """
     Worker thread for processing questions concurrently.
     """
-    def __init__(self, questions_file_path):
+    def __init__(self, repo_path, module_numbers):
         super().__init__()
-        self.questions_file_path = questions_file_path
+        self.repo_path = repo_path
+        self.module_numbers = module_numbers
         self.signals = WorkerSignals()
         self.is_running = True
         self.questions_data = []
@@ -32,40 +35,112 @@ class Worker(QObject):
         self.file_lock = threading.Lock()
         self.user_retry_decision = "skip" # Default
 
-    def _load_questions(self):
-        """Loads questions from the source file."""
-        try:
-            with open(self.questions_file_path, 'r', encoding='utf-8') as f:
-                self.questions_data = json.load(f)
-            # Put questions into the queue with their original index
-            for index, question in enumerate(self.questions_data):
-                self.question_queue.put((index, question))
-            return True
-        except (IOError, json.JSONDecodeError) as e:
-            # We need a signal for critical errors
-            print(f"Failed to load questions: {e}")
-            return False
+    def scan_modules(self):
+        """
+        Scans the repo path for output directories and calculates gaps.
+        Returns a tuple: (list_of_valid_paths, display_string)
+        """
+        existing_modules = []
+
+        if not os.path.exists(self.repo_path):
+            return [], "Repository path does not exist."
+
+        # Find all output_X directories
+        for item in os.listdir(self.repo_path):
+            if item.startswith("output_") and os.path.isdir(os.path.join(self.repo_path, item)):
+                try:
+                    num = int(item.split('_')[-1])
+                    existing_modules.append(num)
+                except ValueError:
+                    continue
+
+        existing_modules.sort()
+
+        if not existing_modules:
+            return [], "No 'output_X' modules found in this directory."
+
+        # Calculate gaps
+        min_mod = existing_modules[0]
+        max_mod = existing_modules[-1]
+        all_in_range = set(range(min_mod, max_mod + 1))
+        existing_set = set(existing_modules)
+        missing_set = all_in_range - existing_set
+        missing_modules = sorted(list(missing_set))
+
+        # Format the display string
+        display_str = f"Available: {min_mod}-{max_mod}"
+        if missing_modules:
+            # Group missing modules for cleaner display (e.g., "56, 57, 60-64")
+            missing_str_parts = []
+            if missing_modules:
+                start = missing_modules[0]
+                prev = start
+                for num in missing_modules[1:]:
+                    if num == prev + 1:
+                        prev = num
+                    else:
+                        if start == prev:
+                            missing_str_parts.append(str(start))
+                        else:
+                            missing_str_parts.append(f"{start}-{prev}")
+                        start = num
+                        prev = num
+                # Handle last group
+                if start == prev:
+                    missing_str_parts.append(str(start))
+                else:
+                    missing_str_parts.append(f"{start}-{prev}")
+
+            display_str += f", excluding {', '.join(missing_str_parts)}"
+        else:
+            display_str += " (Complete)"
+
+        return existing_modules, display_str
 
     def run(self):
         """Main execution loop for the worker."""
-        if not self._load_questions():
-            self.signals.finished.emit()
-            return
+        for module_number in self.module_numbers:
+            if not self.is_running:
+                break
 
-        initial_pool = [q['question_number'] for q in self.questions_data]
-        self.signals.update_ui.emit(initial_pool, [])
+            module_name = f"output_{module_number}"
+            module_path = os.path.join(self.repo_path, module_name)
+            questions_file_path = os.path.join(module_path, 'questions.json')
 
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            # Submit worker threads
-            for i in range(5):
-                if not self.is_running: break
-                executor.submit(self._process_queue, i)
+            self.signals.module_started.emit(module_name)
+
+            if not os.path.exists(questions_file_path):
+                # Using thread_id 0 for module-level messages
+                self.signals.progress.emit(0, f"Skipping module {module_name}: 'questions.json' not found.")
+                continue
+
+            try:
+                with open(questions_file_path, 'r', encoding='utf-8') as f:
+                    self.questions_data = json.load(f)
+
+                # Clear and repopulate the queue for the new module
+                self.question_queue = queue.Queue()
+                for index, question in enumerate(self.questions_data):
+                    self.question_queue.put((index, question))
+
+                self.processed_questions = []
+                initial_pool = [q.get('question_number', i+1) for i, q in enumerate(self.questions_data)]
+                self.signals.update_ui.emit(initial_pool, [])
+
+                with ThreadPoolExecutor(max_workers=5) as executor:
+                    # Each module's questions are processed concurrently
+                    futures = [executor.submit(self._process_queue, i, questions_file_path) for i in range(5)]
+                    for future in futures:
+                        future.result() # Wait for all threads to complete for this module
+
+            except (IOError, json.JSONDecodeError) as e:
+                self.signals.progress.emit(0, f"Error processing module {module_name}: {e}")
+                continue
         
-        # This part is reached after all threads are done
-        self.signals.progress.emit(0, "All questions processed. Finalizing...")
+        self.signals.progress.emit(0, "All selected modules processed. Finalizing...")
         self.signals.finished.emit()
 
-    def _process_queue(self, thread_id):
+    def _process_queue(self, thread_id, questions_file_path):
         """The target function for each thread in the pool."""
         while not self.question_queue.empty() and self.is_running:
             try:
@@ -108,7 +183,7 @@ class Worker(QObject):
                 # Only write to file if the operation was successful
                 if corrected_text:
                     with self.file_lock:
-                        with open(self.questions_file_path, 'w', encoding='utf-8') as f:
+                        with open(questions_file_path, 'w', encoding='utf-8') as f:
                             json.dump(self.questions_data, f, indent=2)
                     self.signals.progress.emit(thread_id, f"Q{q_num}: File updated.")
                     self.processed_questions.append(q_num)
